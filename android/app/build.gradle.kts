@@ -111,6 +111,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            // CI signs both artifacts in an isolated job.
+            if (System.getenv("BUILD_UNSIGNED_RELEASE") == "true") signingConfig = null
         }
     }
 }

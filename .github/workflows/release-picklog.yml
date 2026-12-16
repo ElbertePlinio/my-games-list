@@ -1,0 +1,152 @@
+name: Signed Picklog drafts
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+concurrency:
+  group: picklog-draft-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check version and release tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd .
+          version=$(awk '/^version: / {print $2}' pubspec.yaml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[1-9][0-9]*$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "v${version%+*}" ]]
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha) == "$GITHUB_SHA" ]]
+            gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status | grep -Ex 'ahead|identical'
+            grep -Fxq "# Picklog $version" docs/releases/UNRELEASED.md
+          fi
+  build:
+    needs: check
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment: release-picklog-build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select the pinned Flutter SDK
+        id: sdk
+        run: |
+          version=$(jq -er '.flutter' ./.fvmrc)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: ${{ steps.sdk.outputs.version }}
+          cache: false
+      - name: Build unsigned Android artifacts
+        env:
+          CONFIG: ${{ secrets.CLIENT_CONFIG_B64 }}
+          GOOGLE: ${{ secrets.GOOGLE_SERVICES_B64 }}
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter pub get --enforce-lockfile
+          export BUILD_UNSIGNED_RELEASE=true
+          mkdir "$GITHUB_WORKSPACE/unsigned"
+          args=()
+          test -n "$CONFIG"
+          printf '%s' "$CONFIG" | base64 -d > "$RUNNER_TEMP/client.json"
+          args+=("--dart-define-from-file=$RUNNER_TEMP/client.json")
+          printf '%s' "$GOOGLE" | base64 -d > android/app/google-services.json
+          test -s android/app/google-services.json
+          jq -e '.ENVIRONMENT == "production" and (.API_BASE_URL | startswith("https://")) and (.WEB_BASE_URL | startswith("https://"))' "$RUNNER_TEMP/client.json" >/dev/null
+          touch .env
+          args+=(--flavor prod)
+          flutter build apk --release "${args[@]}"
+          cp build/app/outputs/flutter-apk/app-prod-release.apk "$GITHUB_WORKSPACE/unsigned/app.apk"
+          flutter build appbundle --release "${args[@]}"
+          git diff --exit-code -- pubspec.lock
+          bundles=(build/app/outputs/bundle/*/*.aab)
+          [[ ${#bundles[@]} == 1 ]]
+          cp "${bundles[0]}" "$GITHUB_WORKSPACE/unsigned/app.aab"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: picklog-unsigned-${{ github.run_id }}
+          path: unsigned/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+  draft:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-picklog
+    permissions:
+      contents: write
+    steps:
+      # This job never checks out or runs app code.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: picklog-unsigned-${{ github.run_id }}
+          path: unsigned
+      - name: Check the tag and read notes from its exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha) == "$GITHUB_SHA" ]]
+          gh api "repos/$GITHUB_REPOSITORY/contents/docs/releases/UNRELEASED.md?ref=$GITHUB_SHA" --jq .content | base64 -d > notes.md
+          test -s notes.md
+          mkdir signed
+      - name: Sign and verify the APK and app bundle
+        env:
+          STORE: ${{ secrets.ANDROID_STORE_B64 }}
+          PASS: ${{ secrets.ANDROID_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_ALIAS }}
+          VERSION: ${{ needs.check.outputs.version }}
+          CERT: '02916bb0345d738e2ffac5eba5d66d9cc0fa826fd252e230ff1e96ab12f44c71'
+        run: |
+          set -euo pipefail
+          umask 077
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          store="$RUNNER_TEMP/release.store"
+          printf '%s' "$STORE" | base64 -d > "$store"
+          actual=$(keytool -exportcert -keystore "$store" -storepass:env PASS -alias "$ALIAS" | sha256sum)
+          [[ ${actual%% *} == "$CERT" ]]
+          "$tools/aapt" dump badging unsigned/app.apk > package.txt
+          grep -Fq "package: name='app.picklog' versionCode='${VERSION#*+}' versionName='${VERSION%+*}'" package.txt
+          ! grep -q '^application-debuggable' package.txt || exit 1
+          "$tools/apksigner" sign --ks "$store" --ks-key-alias "$ALIAS" --ks-pass env:PASS --key-pass env:PASS \
+            --v4-signing-enabled false --out signed/picklog.apk unsigned/app.apk
+          "$tools/apksigner" verify --print-certs signed/picklog.apk > certs
+          [[ $(awk '/certificate SHA-256 digest:/ {print $NF}' certs | sort -u) == "$CERT" ]]
+          jarsigner -keystore "$store" -storepass:env PASS -keypass:env PASS \
+            -signedjar signed/picklog.aab unsigned/app.aab "$ALIAS"
+          jarsigner -verify -strict -keystore "$store" -storepass:env PASS signed/picklog.aab "$ALIAS"
+      - name: Create a draft for owner review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd signed && sha256sum ./* > SHA256SUMS)
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha) == "$GITHUB_SHA" ]]
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > existing-tags
+          if grep -Fxq "$GITHUB_REF_NAME" existing-tags; then
+            echo "::error::Review the existing release and its assets before retrying."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Picklog $GITHUB_REF_NAME" --notes-file notes.md signed/*
